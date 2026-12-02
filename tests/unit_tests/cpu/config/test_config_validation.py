@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import contextlib
+from dataclasses import dataclass
 from unittest import mock
 
 import pytest
@@ -15,6 +16,7 @@ from torchtitan.config import DebugConfig, PrecisionConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.validation import validate_model_training_config
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
+from torchtitan.models.base.model import BaseModel
 from torchtitan.models.common.moe.token_dispatcher import HybridEPTokenDispatcher
 from torchtitan.observability.sdc_replayer import SDCReplayer
 from torchtitan.training_engine import TrainingEngine
@@ -316,3 +318,39 @@ def test_cpu_offload_requires_distinct_dp_shard_seeds() -> None:
         parallelism=ParallelismConfig(fsdp_enable_cpu_offloading=True),
         debug=DebugConfig(distinct_seed_mesh_axes=["pp", "dp_shard"]),
     )
+
+
+class _OpaqueModel(BaseModel):
+    @dataclass(kw_only=True, slots=True)
+    class Config(BaseModel.Config):
+        def get_parameter_counts(self, model):
+            return 0, 0
+
+        def build_flops_estimator(self, model, *, seq_len):
+            return lambda batch: 0
+
+
+class _ImperativeModel(_OpaqueModel):
+    @dataclass(kw_only=True, slots=True)
+    class Config(_OpaqueModel.Config):
+        pass
+
+    def parallelize(self, **kwargs):
+        return self
+
+
+@pytest.mark.parametrize("model_type", [_OpaqueModel, _ImperativeModel])
+def test_opaque_ep_requires_model_owned_parallelism(model_type):
+    kwargs = dict(
+        parallelism=ParallelismConfig(expert_parallel_degree=4),
+        training=TrainingConfig(disable_accelerator_graphs=True),
+        debug=DebugConfig(),
+        activation_remat=None,
+        max_num_documents=None,
+    )
+    config = model_type.Config(max_context_length=128)
+    if model_type is _ImperativeModel:
+        validate_model_training_config(config, **kwargs)
+    else:
+        with pytest.raises(ValueError, match="has no routed experts"):
+            validate_model_training_config(config, **kwargs)

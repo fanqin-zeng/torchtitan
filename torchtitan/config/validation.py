@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import cast, TYPE_CHECKING
 
 from torchtitan.models.common.attention import Attention, LinearAttention
 
@@ -91,6 +91,7 @@ def _validate_declared_parallel_axes(
     fails here instead of silently ignoring the EP degree at runtime.
     """
     from torchtitan.distributed.parallelism_context import MeshAxisName
+    from torchtitan.models.base.model import BaseModel
     from torchtitan.models.common.moe import MoE
 
     p = parallelism
@@ -112,9 +113,21 @@ def _validate_declared_parallel_axes(
         f"{fqn}.routed_experts." if fqn else "routed_experts."
         for fqn, _, _, _ in model.traverse(MoE.Config)
     )
+    layouts = _collect_model_layouts(model)
     sparse_required = []
     if p.expert_parallel_degree > 1:
         if not sparse_prefixes:
+            owner = model._owner
+            if (
+                not layouts
+                and owner is not None
+                and issubclass(owner, BaseModel)
+                and cast(type[BaseModel], owner).parallelize
+                is not BaseModel.parallelize
+            ):
+                # An imperative backend owns its parallelism checks. Without a
+                # declarative tree, absence of MoE.Config proves no such fact.
+                return
             raise ValueError(
                 f"{model_name} has no routed experts; set "
                 "parallelism.expert_parallel_degree to 1 (got "
@@ -125,7 +138,7 @@ def _validate_declared_parallel_axes(
         if p.data_parallel_replicate_degree > 1:
             sparse_required.append(MeshAxisName.DP_REPLICATE)
 
-    for fqn, field, axes in _collect_model_layouts(model):
+    for fqn, field, axes in layouts:
         if p.expert_parallel_degree > 1 and fqn.startswith(sparse_prefixes):
             required = sparse_required
         else:
